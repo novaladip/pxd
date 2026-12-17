@@ -23,16 +23,16 @@ Pin the version so a pipeline is reproducible, and install into a directory on
 `PATH` without `sudo`:
 
 ```sh
-curl -fsSL https://pxd.cotc.dev/install.sh | PXD_VERSION=v0.3.0 sh
+curl -fsSL https://pxd.cotc.dev/install.sh | PXD_VERSION=v0.4.0 sh
 
 # or from GitHub directly (same script; the domain is only a redirect):
 curl -fsSL https://raw.githubusercontent.com/novaladip/pxd/main/install.sh \
-  | PXD_VERSION=v0.3.0 PXD_INSTALL_DIR="$HOME/.local/bin" sh
+  | PXD_VERSION=v0.4.0 PXD_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 The installer verifies the archive's SHA-256 against `checksums.txt` and aborts
 on a mismatch; it is quote-safe for a Docker `RUN` step. `PXD_QUIET=1` silences
-progress. Windows agents use `PXD_VERSION=v0.3.0` with
+progress. Windows agents use `PXD_VERSION=v0.4.0` with
 `irm https://pxd.cotc.dev/install.ps1 | iex`.
 
 Keep an installed CLI current with `pxd update` (`--check` reports without
@@ -154,7 +154,7 @@ DNS, TLS) → `7`, other 4xx → `1` with the server's code.
 pxd version [--json]
 pxd config show [--json]
 pxd config path [--json]
-pxd login [--username <id>] [--password-stdin] [--json]
+pxd login [--username <id>] [--password-stdin] [--with-token] [--json]
 pxd logout [--all] [--json]
 pxd whoami [--json]
 pxd doctor [--json]
@@ -194,7 +194,8 @@ otherwise it prints help.
 - `pxd config show` prints the resolved profile, drive URL and auth URL plus
   the source of each value (`flag`, `env`, `file`, `default`).
 - `pxd config path` prints the config file path. The file need not exist.
-- `pxd login` authenticates and stores the session.
+- `pxd login` authenticates and stores the session. `pxd login --with-token`
+  stores a Drive personal access token instead (see below).
 - `pxd logout` revokes the session and deletes local credentials.
 - `pxd whoami` shows the user, credential source and token expiry, and verifies
   that Personax Drive accepts the token.
@@ -640,8 +641,22 @@ and checks them; `pxd` has no command to manage them.
   revoke it in Drive web.
 - Tokens from Personax Auth (`pxpat_…`) no longer work. `pxd` names them as
   obsolete and exits `3` (`PAT_INVALID`); create a new one in Drive web.
+- To keep a token on a machine instead of setting `PXD_TOKEN` each time, store
+  it with `pxd login --with-token`. On a terminal it asks for the token; off a
+  terminal it reads the first line of stdin:
+
+  ```sh
+  printf '%s\n' "$TOKEN" | pxd login --with-token --json
+  ```
+
+  `pxd` checks the token against Drive first and stores nothing if Drive
+  refuses it (exit `3`, `PAT_INVALID`). It replaces any stored session for the
+  profile, like a password login, and later commands use it with `source`
+  `pat`. `PXD_TOKEN` and `PXD_USERNAME/PXD_PASSWORD` still take precedence.
 - `pxd logout` cannot revoke a PAT. With `PXD_TOKEN` set it points at Drive
-  web and exits `2`.
+  web and exits `2`. With a token stored by `pxd login --with-token` it deletes
+  it from this machine and warns that the token still works until revoked in
+  Drive web.
 
 ## Credential sources
 
@@ -659,7 +674,8 @@ Resolution order, **first match wins**:
    out best-effort when the command exits. Setting only one of the two is a
    usage error (exit `2`). Still supported, but not recommended for CI now that
    PATs exist.
-3. A stored session for the active profile + auth URL (from `pxd login`).
+3. A stored session for the active profile + auth URL (from `pxd login`), or a
+   personal access token stored with `pxd login --with-token`.
 4. Nothing available — exit `3` with `error_code: "NOT_LOGGED_IN"`. `pxd` never
    prompts outside `pxd login` in an interactive terminal.
 
