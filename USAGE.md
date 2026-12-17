@@ -4,7 +4,7 @@
 > `pxd config path`, `pxd login`, `pxd logout`, `pxd whoami`, `pxd doctor`,
 > `pxd ls`, `pxd search`, `pxd tree`, `pxd stat`, `pxd mkdir`, `pxd upload`, `pxd download`,
 > `pxd mv`, `pxd rename`, `pxd rm`, `pxd trash ls|restore|empty`, `pxd url`,
-> `pxd link create`, `pxd token create|ls|revoke`, `pxd ui` and `pxd update` are
+> `pxd link create`, `pxd ui` and `pxd update` are
 > available.
 > **This file must be updated as each new command lands.**
 
@@ -23,16 +23,16 @@ Pin the version so a pipeline is reproducible, and install into a directory on
 `PATH` without `sudo`:
 
 ```sh
-curl -fsSL https://pxd.cotc.dev/install.sh | PXD_VERSION=v0.2.0 sh
+curl -fsSL https://pxd.cotc.dev/install.sh | PXD_VERSION=v0.3.0 sh
 
 # or from GitHub directly (same script; the domain is only a redirect):
 curl -fsSL https://raw.githubusercontent.com/novaladip/pxd/main/install.sh \
-  | PXD_VERSION=v0.2.0 PXD_INSTALL_DIR="$HOME/.local/bin" sh
+  | PXD_VERSION=v0.3.0 PXD_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 The installer verifies the archive's SHA-256 against `checksums.txt` and aborts
 on a mismatch; it is quote-safe for a Docker `RUN` step. `PXD_QUIET=1` silences
-progress. Windows agents use `PXD_VERSION=v0.2.0` with
+progress. Windows agents use `PXD_VERSION=v0.3.0` with
 `irm https://pxd.cotc.dev/install.ps1 | iex`.
 
 Keep an installed CLI current with `pxd update` (`--check` reports without
@@ -43,15 +43,9 @@ agents and CI to turn it off entirely.
 
 ## Recipe: upload a build artifact and share it (CI)
 
-Create a personal access token once, from a machine where you are signed in
-interactively, and store it as the CI secret `PXD_TOKEN`:
-
-```sh
-pxd login
-pxd token create --name ci-android --expires 90d   # copy the pxpat_... value now
-# then, in the CI secret store:
-#   PXD_TOKEN=pxpat_...
-```
+Create a personal access token once in Drive web (**Account → Personal access
+tokens → Create token**), copy the `pxdpat_…` value it shows once, and store it
+as the CI secret `PXD_TOKEN`.
 
 A PAT is long-lived and does not rotate, so it is safe for ephemeral and
 parallel runners. `PXD_USERNAME`/`PXD_PASSWORD` still work but log in on every
@@ -183,9 +177,6 @@ pxd trash restore <id|name...>
 pxd trash empty [--yes]
 pxd url <path> [--inline]
 pxd link create <path> [--expires 7d|24h|<RFC3339>] [--password-stdin]
-pxd token create --name <name> [--expires 90d|never]
-pxd token ls
-pxd token revoke <id|name>
 pxd ui
 pxd update [--version vX.Y.Z] [--check] [--json]
 pxd --help
@@ -633,58 +624,32 @@ printf '%s\n' "$LINK_PASSWORD" | pxd link create /docs --expires 24h --password-
 - **The `url` is shown once and cannot be retrieved again** — store it if you
   need it later.
 
-### token
+### Personal access tokens
 
 Personal access tokens are the recommended credential for agents and CI: they
-are long-lived, do not rotate, and can be revoked individually.
+are long-lived, do not rotate, and can be revoked individually. Drive issues
+and checks them; `pxd` has no command to manage them.
 
-```sh
-pxd token create --name ci-android --expires 90d
-pxd token ls --json
-pxd token revoke ci-android
-```
-
-- `token create` requires a session from `pxd login`. It refuses environment
-  credentials with exit `3` (`INTERACTIVE_SESSION_REQUIRED`): a CI or PAT
-  credential must not be able to mint more secrets. The service is always
-  `personax-drive`.
-- `--expires` is a number of days with a `d` suffix (`1d`..`365d`, default
-  `90d`) or `never`. The server also refuses names already used by an active
-  token (`PAT_NAME_TAKEN`, exit 5) and more than 50 active tokens
-  (`PAT_LIMIT_REACHED`, exit 5).
-- **The token is printed exactly once** and cannot be retrieved again. Store it
-  immediately as `PXD_TOKEN` in the CI secret store.
-
-  ```json
-  {"ok":true,"id":"…","name":"ci-android","token":"pxpat_…","display_prefix":"pxpat_abc12","expires_at":"2027-02-07T10:00:00Z"}
-  ```
-
-  `expires_at` is `null` for `never`.
-- `token ls` never includes secrets, only `display_prefix`:
-
-  ```json
-  {"ok":true,"items":[{"id":"…","name":"ci-android","display_prefix":"pxpat_abc12","service":"personax-drive","expires_at":"…","last_used_at":null,"revoked_at":null,"created_at":"…"}],"total":1}
-  ```
-
-- `token revoke <id|name>` accepts a token id or the exact name of an active
-  token. Ambiguous names exit `2` with the candidate ids; unknown names exit `4`.
-  Revocation is immediate and idempotent:
-
-  ```json
-  {"ok":true,"id":"…","revoked":true}
-  ```
-
-- `pxd logout` cannot revoke a PAT. With `PXD_TOKEN` set it explains to use
-  `pxd token revoke` and exits `2`.
+- Create, list and revoke them in Drive web under **Account → Personal access
+  tokens**. The secret (`pxdpat_…`) is shown once and cannot be retrieved
+  again. Expiry is 30, 90 or 365 days, or never.
+- A token works on Drive files, folders, uploads and share links. It does not
+  work for Moments, folder sharing with other people, or admin features; those
+  commands answer `403 PAT_NOT_ALLOWED`.
+- Signing out everywhere or changing your password does not revoke a token;
+  revoke it in Drive web.
+- Tokens from Personax Auth (`pxpat_…`) no longer work. `pxd` names them as
+  obsolete and exits `3` (`PAT_INVALID`); create a new one in Drive web.
+- `pxd logout` cannot revoke a PAT. With `PXD_TOKEN` set it points at Drive
+  web and exits `2`.
 
 ## Credential sources
 
 Resolution order, **first match wins**:
 
-1. `PXD_TOKEN` — a personal access token (`pxpat_…`). Exchanged for a
-   short-lived access token on first use via `POST /auth/token-exchange`, held
-   **in memory only** and re-exchanged within 30 s of expiry or after a 401
-   (single-flight, like a refresh). Nothing is written to disk. The prefix is
+1. `PXD_TOKEN` — a Drive personal access token (`pxdpat_…`). Sent as the
+   bearer on every Drive request; Personax Auth is never called and nothing is
+   written to disk. A 401 is final, not retried. The prefix is
    validated locally, so a malformed value exits `3` (`PAT_INVALID`) without a
    network call; an unknown, revoked or expired token also exits `3` with
    "personal access token is invalid, expired or revoked". This is the
@@ -699,11 +664,9 @@ Resolution order, **first match wins**:
    prompts outside `pxd login` in an interactive terminal.
 
 `PXD_TOKEN`, `PXD_USERNAME` and `PXD_PASSWORD` apply to every command that needs
-authentication. `pxd token create|ls|revoke` are the exception: they require a
-stored interactive session and refuse `PXD_TOKEN` and `PXD_USERNAME/PASSWORD`
-with exit `3` (`INTERACTIVE_SESSION_REQUIRED`), so a CI secret cannot mint or
-revoke more secrets. `pxd logout` with `PXD_TOKEN` set exits `2` and points at
-`pxd token revoke`.
+authentication. With `PXD_TOKEN`, `pxd whoami` reports only the user id (Auth
+is not asked) and `access_expires_at` is empty. `pxd logout` with `PXD_TOKEN`
+set exits `2` and points at Drive web.
 
 ### Storage
 
@@ -728,9 +691,8 @@ pair another `pxd` process already rotated. A revoked or expired refresh token
 deletes the stored record and exits `3` with a message telling you to run
 `pxd login` (or set `PXD_TOKEN` for automation).
 
-PATs do not rotate, so `PXD_TOKEN` uses the same single-flight exchange but no
-store and no cross-process lock: the exchanged access token lives in memory for
-the duration of one command.
+PATs do not rotate, so `PXD_TOKEN` needs no refresh, store or cross-process
+lock.
 
 ## Global flags
 
@@ -772,8 +734,7 @@ in which case built-in defaults apply.
 
 ## Current limitations
 
-- `PXD_TOKEN` personal access tokens are supported end to end; PATs are minted
-  and revoked only from a stored interactive session.
+- Personal access tokens are managed only in Drive web; `pxd` just uses them.
 - Interactive-TTY confirmations use a simple yes/no prompt; there is no
   `--dry-run` for `rm` or `trash empty`.
 - No checksums are exposed by the API, so `--if-changed` and the download
