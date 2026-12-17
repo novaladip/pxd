@@ -23,16 +23,16 @@ Pin the version so a pipeline is reproducible, and install into a directory on
 `PATH` without `sudo`:
 
 ```sh
-curl -fsSL https://pxd.cotc.dev/install.sh | PXD_VERSION=v0.4.0 sh
+curl -fsSL https://pxd.cotc.dev/install.sh | PXD_VERSION=v0.5.0 sh
 
 # or from GitHub directly (same script; the domain is only a redirect):
 curl -fsSL https://raw.githubusercontent.com/novaladip/pxd/main/install.sh \
-  | PXD_VERSION=v0.4.0 PXD_INSTALL_DIR="$HOME/.local/bin" sh
+  | PXD_VERSION=v0.5.0 PXD_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 The installer verifies the archive's SHA-256 against `checksums.txt` and aborts
 on a mismatch; it is quote-safe for a Docker `RUN` step. `PXD_QUIET=1` silences
-progress. Windows agents use `PXD_VERSION=v0.4.0` with
+progress. Windows agents use `PXD_VERSION=v0.5.0` with
 `irm https://pxd.cotc.dev/install.ps1 | iex`.
 
 Keep an installed CLI current with `pxd update` (`--check` reports without
@@ -102,6 +102,7 @@ Failures with `--json` are written to stdout as:
 `error_code` is the server's code when the failure came from an API call.
 CLI-generated codes include `USAGE`, `UNEXPECTED`, `UNKNOWN_PROFILE`,
 `NOT_LOGGED_IN`, `PAT_INVALID`, `INTERACTIVE_SESSION_REQUIRED`, `NETWORK`,
+`UPLOAD_PART_FAILED`, `UPLOAD_SESSION_UNSUPPORTED`,
 `INVALID_PATH`, `PATH_NOT_FOUND`, `NOT_A_FOLDER`, `IS_A_DIRECTORY`,
 `AMBIGUOUS_PATH`, `AMBIGUOUS_NAME`, `INVALID_LOCAL_PATH`, `LOCAL_FILE_EXISTS`,
 `DOWNLOAD_SIZE_MISMATCH`, `EMPTY_FILE`, `NOT_A_FILE`, `CONFIRMATION_REQUIRED`,
@@ -425,20 +426,38 @@ idempotency.
 
 #### Upload mechanics (for troubleshooting)
 
-1. `POST /api/v1/uploads` creates a session; `UPLOAD_TOO_LARGE` (exit 6) is
-   reported here, before any bytes are sent.
-2. The file is streamed as `multipart/form-data` straight to the presigned
-   storage URL with a precomputed `Content-Length` (never buffered in memory).
-   No bearer token is sent to storage. All `upload_fields` go first and the file
-   part last, with the declared content type.
-3. `POST /api/v1/uploads/:id/complete` creates the node. `503
-   UPLOAD_COMMIT_INDETERMINATE` means the outcome is unknown and is retried.
+1. `POST /api/v1/uploads` creates a session; `UPLOAD_TOO_LARGE` and
+   `QUOTA_EXCEEDED` (both exit 6) are reported here, before any bytes are sent.
+   The server picks the protocol in `mode`: `single` for smaller files,
+   `multipart` at or above its threshold (512 MiB by default).
+2. The bytes go straight to storage, never buffered in memory and never with
+   a bearer token:
+   - `single`: the file is streamed as `multipart/form-data` to the presigned
+     URL with a precomputed `Content-Length`. All `upload_fields` go first and
+     the file part last, with the declared content type.
+   - `multipart`: the file is cut into `part_size` parts, and each part's exact
+     byte range is PUT to its own presigned URL, one part after another.
+3. `POST /api/v1/uploads/:id/complete` creates the node (with the part list
+   for a multipart session). `503 UPLOAD_COMMIT_INDETERMINATE` means the
+   outcome is unknown and is retried.
 
 Create-session and complete are retried up to 4 attempts with exponential
 backoff and jitter on network errors, 429 (honouring `Retry-After`) and
 502/503/504. A failed storage POST is retried with a **new** upload session,
-because a presigned POST may be single-use. Progress goes to stderr: a bar on a
+because a presigned POST may be single-use. A failed multipart part is retried
+against the same URL, so only that part is sent again; a part that runs out of
+attempts ends the upload with `UPLOAD_PART_FAILED` (exit 7), and rerunning the
+command starts the file over. Progress goes to stderr: a bar on a
 TTY, a plain line at most every 2 s otherwise, nothing with `--json`/`--quiet`.
+
+A pending session reserves the file's size against the storage quota. `pxd`
+aborts every session it gives up on (a replaced retry, a failed or cancelled
+upload), which releases the reservation at once. `QUOTA_EXCEEDED` carries
+`quota_bytes`, `used_bytes`, `reserved_bytes`, `available_bytes` and
+`requested_bytes` in `details`; a large `reserved_bytes` means pending uploads,
+not stored files, hold the space. `UPLOAD_SESSION_UNSUPPORTED` (exit 1) means
+the server answered with an upload protocol this `pxd` does not know: run
+`pxd update`.
 
 MIME types are chosen locally: an override table (`.apk` →
 `application/vnd.android.package-archive`, `.aab` → `application/octet-stream`),
@@ -756,7 +775,8 @@ in which case built-in defaults apply.
 - No checksums are exposed by the API, so `--if-changed` and the download
   resume are size-based; a same-size change is not detected.
 - Uploads and downloads are sequential per file with a bounded worker pool
-  (`-j`); there is no multipart/resumable upload yet.
+  (`-j`). Large uploads are multipart, but not resumable: an interrupted upload
+  starts over.
 - The interactive TUI runs transfers three at a time (the CLI's `-j` default is
   four). Inline image previews need a Kitty-compatible terminal; set
   `PXD_TUI_NO_IMAGES=1` to disable them, `PXD_TUI_ASCII=1` for ASCII glyphs.
