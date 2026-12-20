@@ -2,8 +2,8 @@
 
 > **Status: M5 (agent path + interactive TUI).** `pxd version`, `pxd config show`,
 > `pxd config path`, `pxd login`, `pxd logout`, `pxd whoami`, `pxd doctor`,
-> `pxd ls`, `pxd search`, `pxd tree`, `pxd stat`, `pxd mkdir`, `pxd upload`, `pxd download`,
-> `pxd mv`, `pxd rename`, `pxd rm`, `pxd trash ls|restore|empty`, `pxd url`,
+> `pxd ls`, `pxd search`, `pxd tree`, `pxd stat`, `pxd mkdir`, `pxd upload`, `pxd sync`,
+> `pxd download`, `pxd mv`, `pxd rename`, `pxd rm`, `pxd trash ls|restore|empty`, `pxd url`,
 > `pxd link create`, `pxd ui` and `pxd update` are
 > available.
 > **This file must be updated as each new command lands.**
@@ -23,16 +23,16 @@ Pin the version so a pipeline is reproducible, and install into a directory on
 `PATH` without `sudo`:
 
 ```sh
-curl -fsSL https://pxd.cotc.dev/install.sh | PXD_VERSION=v0.5.0 sh
+curl -fsSL https://pxd.cotc.dev/install.sh | PXD_VERSION=v0.6.0 sh
 
 # or from GitHub directly (same script; the domain is only a redirect):
 curl -fsSL https://raw.githubusercontent.com/novaladip/pxd/main/install.sh \
-  | PXD_VERSION=v0.5.0 PXD_INSTALL_DIR="$HOME/.local/bin" sh
+  | PXD_VERSION=v0.6.0 PXD_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 The installer verifies the archive's SHA-256 against `checksums.txt` and aborts
 on a mismatch; it is quote-safe for a Docker `RUN` step. `PXD_QUIET=1` silences
-progress. Windows agents use `PXD_VERSION=v0.5.0` with
+progress. Windows agents use `PXD_VERSION=v0.6.0` with
 `irm https://pxd.cotc.dev/install.ps1 | iex`.
 
 Keep an installed CLI current with `pxd update` (`--check` reports without
@@ -64,9 +64,54 @@ pxd link create "/example/$PROJECT/app-$VERSION.apk" --expires 7d --json
 {"ok":true,"id":"…","url":"https://personax-drive.cotc.dev/s/…","expires_at":"2026-11-16T10:00:00Z","has_password":false}
 ```
 
-`--parents` creates `/example/$PROJECT` when it does not exist yet,
-`--on-conflict=overwrite` replaces a previous build of the same version, and
-`--if-changed` makes a retried pipeline a no-op when the size is unchanged.
+`--parents` creates `/example/$PROJECT` when it does not exist yet, and
+`--on-conflict=overwrite` replaces a previous build of the same version. Add
+`--if-changed` to make a retried pipeline a no-op when Drive already holds the
+same contents: the upload is skipped when the file's Content digest on Drive
+equals the SHA-256 of the local file (see [--if-changed](#--if-changed)).
+
+## Recipe: Sync a folder to Drive
+
+`pxd sync` is a one-way copy of a local folder into a Drive folder that
+transfers only the files whose contents differ, judged by Content digest and
+never by size. Print the Sync plan first, then carry it out:
+
+```sh
+pxd sync ./work "/3D Model/Latest" --dry-run --json   # the Sync plan; changes nothing on Drive
+pxd sync ./work "/3D Model/Latest" --json             # transfer, then prove each file Verified
+```
+
+Both print one JSON object of the same shape (see [sync](#sync)):
+
+1. **Read the Sync plan.** `files` has one entry per path with its `outcome`:
+   `created` and `updated` will be uploaded, `skipped` already has the same
+   Content digest, `ignored` and `remote_only` are left alone. `totals` has the
+   count and bytes per outcome, and `trashed_bytes`: what the updates will send
+   to the trash. A dry run exits `0` even when it lists `failed` paths, so check
+   `totals.failed.count` (a type clash or an unreadable local file) before the
+   real run.
+2. **Run it and branch on the exit code.**
+   - `0`: every `created` and `updated` file was transferred and is Verified
+     (`"verification":"verified"`).
+   - `8` (`SYNC_NOT_VERIFIED`): everything was transferred, but at least one
+     file is `unverified` or `mismatch`, so the copy on Drive is not proven.
+     `details.path` and `details.reason` name the first such file. Run the same
+     command again: a `mismatch` file is sent again, and an `unverified` file
+     is `skipped` once Drive reports a matching Content digest (while Drive
+     still reports none, it is uploaded again). Do not treat `8` as success.
+   - any other code: the Sync is incomplete. The files with
+     `"outcome":"failed"` were not transferred, and each has a `reason`;
+     `error_code`, `message` and `details.path` give the cause. `7` is safe to
+     retry by running the same command again; `5` is a type clash that needs a
+     decision on one side; `3` needs new credentials.
+3. **Retry by rerunning.** `pxd sync` keeps no state between runs: no progress
+   file and no cache. The same command builds a new Sync plan and transfers
+   only the files still missing or different.
+
+Files that exist only on Drive are reported as `remote_only` and never changed
+or removed. An update sends the old file to the trash, where it still counts
+towards the storage quota; `pxd sync` never empties the trash
+(`pxd trash empty --yes` does).
 
 ## Output contract
 
@@ -107,10 +152,15 @@ CLI-generated codes include `USAGE`, `UNEXPECTED`, `UNKNOWN_PROFILE`,
 `AMBIGUOUS_PATH`, `AMBIGUOUS_NAME`, `INVALID_LOCAL_PATH`, `LOCAL_FILE_EXISTS`,
 `DOWNLOAD_SIZE_MISMATCH`, `EMPTY_FILE`, `NOT_A_FILE`, `CONFIRMATION_REQUIRED`,
 `CANCELLED`, `NODE_MOVE_INTO_SELF`, `NODE_MOVE_INTO_DESCENDANT`, `UNHEALTHY`,
-`MANAGED_INSTALL`, `DEV_BUILD`, `CHECKSUM_MISMATCH`, `CHECKSUM_MISSING` and
-`UPDATE_FAILED`. `details` is always an object (empty when there is no extra
+`MANAGED_INSTALL`, `DEV_BUILD`, `CHECKSUM_MISMATCH`, `CHECKSUM_MISSING`,
+`UPDATE_FAILED` and `SYNC_NOT_VERIFIED`. `details` is always an object (empty when there is no extra
 context). Without `--json`, the message is written to stderr as
 `error: <message>`.
+
+`pxd sync` is the one command whose failure object carries more than these four
+keys: once its Sync plan is built, a failed run prints the full report (`files`,
+`totals`) with `"ok":false` and `error_code`, `message` and `details` added to
+it. It is still exactly one object. See [sync](#sync).
 
 ## Exit codes
 
@@ -124,6 +174,7 @@ context). Without `--json`, the message is written to stderr as
 | 5 | Conflict: `NODE_NAME_EXISTS`, `UPLOAD_NAME_EXISTS`, `LOCAL_FILE_EXISTS`, any HTTP 409 |
 | 6 | Too large: `UPLOAD_TOO_LARGE`, HTTP 413 |
 | 7 | Network / server unavailable — safe to retry (429, 5xx, dial/timeout/TLS) |
+| 8 | Not Verified: `pxd sync` transferred every file, but at least one is `unverified` or `mismatch` (`SYNC_NOT_VERIFIED`) |
 
 `NODE_MOVE_INTO_SELF` and `NODE_MOVE_INTO_DESCENDANT` exit `2` even though the
 server reports them as 409. Unknown commands and unknown flags always exit `2`,
@@ -168,6 +219,8 @@ pxd mkdir [-p] <path>
 pxd upload [-p|--parents] [-r|--recursive] [-j N] [--name <name>]
            [--on-conflict fail|skip|rename|overwrite] [--if-changed]
            <local...> <remote-dir>
+pxd sync [--dry-run] [-j N] [--verify digest|download|none]
+         [--verify-timeout <duration>] <dir> <drive-folder>
 pxd download [-r] [-j N] [--on-conflict fail|skip|overwrite|rename]
              <remote...> <local>
 pxd mv <src...> <dst>
@@ -268,13 +321,17 @@ pxd ls /example/myapp --json
 ```
 
 ```json
-{"ok":true,"path":"/example/myapp","items":[{"id":"…","name":"app-1.4.0.apk","type":"file","size":48213344,"updated_at":"2026-11-09T10:00:00Z","path":"/example/myapp/app-1.4.0.apk"},{"id":"…","name":"builds","type":"folder","size":1024,"updated_at":"2026-11-09T09:00:00Z","path":"/example/myapp/builds"}],"total":2}
+{"ok":true,"path":"/example/myapp","items":[{"id":"…","name":"app-1.4.0.apk","type":"file","size":48213344,"content_digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","updated_at":"2026-11-09T10:00:00Z","path":"/example/myapp/app-1.4.0.apk"},{"id":"…","name":"builds","type":"folder","size":1024,"content_digest":null,"updated_at":"2026-11-09T09:00:00Z","path":"/example/myapp/builds"}],"total":2}
 ```
 
 - Every page is fetched (100 per request), so the listing is complete.
 - A file path prints that single node as the only item.
 - `size` is the file size or a folder's recursive size; it can be `null` when
   the API does not load sizes.
+- `content_digest` is the file's Content digest: the SHA-256 of its stored
+  bytes as Drive worked it out, 64 hex characters. The key is always present;
+  it is `null` for a folder and for a file whose digest Drive has not worked
+  out yet. Only `--json` shows it.
 - `mime_type` is never emitted: the node API does not expose a content type.
   The MIME type is only known to `pxd upload`, where it is chosen locally.
 - Human output: folders get a trailing `/`. `-l` adds size, modified time and
@@ -334,11 +391,14 @@ pxd stat /example/myapp/app-1.4.0.apk --json
 ```
 
 ```json
-{"ok":true,"id":"…","parent_id":"…","name":"app-1.4.0.apk","type":"file","size":48213344,"created_at":"2026-11-09T09:59:00Z","updated_at":"2026-11-09T10:00:00Z","path":"/example/myapp/app-1.4.0.apk"}
+{"ok":true,"id":"…","parent_id":"…","name":"app-1.4.0.apk","type":"file","size":48213344,"content_digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","created_at":"2026-11-09T09:59:00Z","updated_at":"2026-11-09T10:00:00Z","path":"/example/myapp/app-1.4.0.apk"}
 ```
 
-`last_accessed_at` is present once the node has been read. The drive root
-cannot be stat-ed (`INVALID_PATH`).
+`content_digest` is the file's Content digest (the SHA-256 of its stored bytes
+as Drive worked it out). It is always present, and `null` for a folder and for a
+file whose digest Drive has not worked out yet; plain output prints
+`content_digest: -` then. `last_accessed_at` is present once the node has been
+read. The drive root cannot be stat-ed (`INVALID_PATH`).
 
 ### mkdir
 
@@ -382,7 +442,10 @@ Several files (`--json`), one object per file:
 ```
 
 - `reason` appears when `skipped` is true: `"exists"` (`--on-conflict=skip`) or
-  `"unchanged"` (`--if-changed`).
+  `"unchanged"` (`--if-changed`). It also appears on a file that **was**
+  uploaded (`"skipped":false`) when `--if-changed` sent it because Drive has no
+  Content digest for the existing file: `"remote digest unavailable"`.
+  Otherwise the key is absent.
 - `replaced` is the id of the node that `--on-conflict=overwrite` moved to the
   trash.
 - `--name` is applied to the single uploaded file; otherwise the remote name is
@@ -414,15 +477,42 @@ exit 5).
 
 #### --if-changed
 
-Skips the upload when a node with the target name already exists **and its size
-equals the local file's size** (`"skipped":true,"reason":"unchanged"`, exit 0).
-Otherwise `--on-conflict` decides what happens.
+Compares Content digests: the SHA-256 of the local file against the Content
+digest Drive reports for the existing file with the target name. Sizes are never
+compared, so a file edited in place without changing its byte count is detected
+as changed.
 
-**Caveat:** the API exposes no checksum, so `--if-changed` compares the size
-only. A rebuilt artifact with an identical size is *not* detected as changed;
-combine it with `--on-conflict=overwrite` when a same-size change must still be
-published, and version your artifact names (`app-$VERSION.apk`) for exact
-idempotency.
+- Equal digests: the upload is skipped (`"skipped":true,"reason":"unchanged"`,
+  exit 0). `node_id` is the existing node.
+- Different digests: the file counts as changed and `--on-conflict` decides
+  what happens. The default is `fail` (exit `5`), so pair `--if-changed` with
+  `--on-conflict=overwrite` to replace a changed file:
+
+  ```sh
+  pxd upload notes.md /example --if-changed --on-conflict=overwrite --json
+  ```
+
+  ```json
+  {"ok":true,"node_id":"…","path":"/example/notes.md","name":"notes.md","size":3,"mime_type":"text/markdown; charset=utf-8","skipped":false,"replaced":"…"}
+  ```
+
+- Drive has not worked out the existing file's Content digest
+  (`"content_digest":null` in `pxd stat`): the file counts as changed too, and
+  the result of the upload carries `"reason":"remote digest unavailable"`:
+
+  ```json
+  {"ok":true,"node_id":"…","path":"/example/notes.md","name":"notes.md","size":15,"mime_type":"text/markdown; charset=utf-8","skipped":false,"reason":"remote digest unavailable","replaced":"…"}
+  ```
+
+- No file with that name yet, or the name belongs to a folder: `--if-changed`
+  has no effect and the upload proceeds as without it.
+
+**Cost:** when the existing file has a Content digest, the local file is read
+once, in full, to work out its SHA-256 before anything is sent. A retried
+pipeline therefore reads each file again even when nothing is uploaded. Against
+a Drive that reports no Content digests, `--if-changed` never skips.
+
+To bring a whole folder up to date, use [`pxd sync`](#sync).
 
 #### Upload mechanics (for troubleshooting)
 
@@ -464,6 +554,249 @@ MIME types are chosen locally: an override table (`.apk` →
 then `mime.TypeByExtension`, then content sniffing of the first 512 bytes, then
 `application/octet-stream`. Zero-byte files cannot be uploaded (`EMPTY_FILE`,
 exit 2).
+
+### sync
+
+```sh
+pxd sync [--dry-run] [-j N] [--verify digest|download|none] \
+  [--verify-timeout <duration>] <dir> <drive-folder>
+```
+
+Sync is a one-way copy of a local folder into a Drive folder that transfers only
+the files whose contents differ. Contents are compared by Content digest (the
+SHA-256 of the local file against the Content digest Drive reports), never by
+size. There is no size-only mode and no flag to turn the comparison off.
+
+- Both arguments are folders. A `<dir>` that is a single file is a usage error
+  (exit `2`) that points at `pxd upload --if-changed`; a `<dir>` that does not
+  exist is `INVALID_LOCAL_PATH` (exit `2`). `<drive-folder>` follows the
+  [path rules](#paths), including `id:<uuid>` and `/`; a file there is
+  `NOT_A_FOLDER` (exit `2`). The local side is checked before any network use.
+- **One-way, local to Drive.** A file that exists only on Drive is reported as
+  `remote_only` and never changed or removed. There is no `--delete`.
+- `--dry-run` prints the Sync plan and changes nothing on Drive: no folder is
+  created and no file is uploaded or downloaded. It does list the Drive folder
+  and read the local files that need comparing. It exits `0` even when the Sync
+  plan lists `failed` paths.
+- Without `--dry-run` the same Sync plan is carried out. The Drive folder and
+  the subfolders the transferred files need are created; an empty local folder
+  is not created on Drive, and a Sync that transfers nothing creates nothing.
+- An update replaces the file the way `--on-conflict=overwrite` does: the old
+  file goes to the **trash**, where it stays restorable, and the new one gets a
+  new node id. Trashed files still count towards the storage quota, and
+  `pxd sync` never empties the trash; `totals.trashed_bytes` says how much the
+  updates sent there.
+- `-j N` transfers up to N files at once (default 4, maximum 16).
+- One file failing does not stop the others. Only refused credentials or an
+  interrupt stop a Sync early.
+- **No local state.** Nothing is remembered between runs: no progress file and
+  no cache of digests. To retry, run the same command again; only the files
+  still missing or different are transferred.
+
+#### Outcomes
+
+Every path gets exactly one `outcome`:
+
+| Outcome | Meaning | `reason` |
+| --- | --- | --- |
+| `created` | Not on Drive yet; uploaded. | — |
+| `updated` | On Drive with different contents, or with a Content digest Drive has not worked out yet; uploaded, the old file trashed. | `remote digest unavailable` in the second case |
+| `skipped` | Same Content digest; nothing is sent. | — |
+| `ignored` | A local path left out of the Sync. It does not fail the Sync. | `matched .pxdignore`, `empty file`, `not a regular file` (symlinks and special files) |
+| `remote_only` | Exists only on Drive; never touched. | — |
+| `failed` | Not transferred. | see below |
+
+`failed` reasons known from the Sync plan, so a dry run shows them too:
+
+- `file locally, folder on Drive` and `folder locally, file on Drive`: a type
+  clash. Drive is left untouched for that path. The second is reported on the
+  folder's own path (with `"size":null`), and every local file below it is
+  `failed` with `parent folder is a file on Drive`.
+- `cannot read local file: <what the system said>`.
+
+A real run adds:
+
+- the message of the error that failed the upload, for example
+  `server returned HTTP 503 Service Unavailable`;
+- `cannot create folder <path>: <error>` for a file whose Drive folder could
+  not be created;
+- `not attempted`: the Sync stopped before this file's turn, and Drive is
+  unchanged for the path;
+- `interrupted`: the file was being transferred when the Sync stopped, and
+  Drive keeps what it had.
+
+The outcome of a real run is what was really done: when Drive changed after the
+Sync plan was built, a planned `created` can come out `updated`, and the
+reverse.
+
+#### .pxdignore
+
+`.pxdignore` uses gitignore syntax (including `!` negation and `dir/` rules)
+and is read **only from the root of `<dir>`**. A `.pxdignore` in a subfolder is
+a plain file with no rules. The root `.pxdignore` itself is always part of the
+Sync, whatever its rules say. A file under an excluded folder is listed as
+`ignored`, not dropped from the report.
+
+#### Verification
+
+A real run puts every transferred file (`created` or `updated`) through
+verification and records the result in the separate `verification` field. The
+outcome stays `created` or `updated`.
+
+| `verification` | Meaning |
+| --- | --- |
+| `verified` | What Drive holds has the SHA-256 of the file that was sent. |
+| `unverified` | That could not be established; `reason` says why. |
+| `mismatch` | What Drive holds differs from the file that was sent. |
+| `null` | Not put through verification: the file was not transferred, the run is a dry run, or `--verify=none`. |
+
+`--verify` chooses the proof:
+
+| Mode | Behaviour |
+| --- | --- |
+| `digest` (default) | Wait for Drive to report the Content digest of each new file and compare it with the SHA-256 of the file sent. No file is downloaded. A file with no Content digest in time is `unverified`. |
+| `download` | Download each transferred file and compare its SHA-256. Nothing is written to disk and no Content digest from Drive is needed, but every transferred byte is downloaded once. Used only when asked for: never as a fallback when a Content digest does not arrive. |
+| `none` | Skip verification. `verification` is `null` and the exit code never becomes `8`. |
+
+`--verify-timeout` (default `2m`, any Go duration such as `30s` or `5m`) bounds
+the wait of `--verify=digest` for the **whole Sync**, counted from the last
+finished upload, not per file. Only the files still without a Content digest are
+asked about again, after 1 s, then twice as long each time up to 5 s. `0` does
+not wait: each file is looked at once. It does not apply to
+`--verify=download`. A negative value, like an unknown `--verify`, is a usage
+error (exit `2`) before any network use.
+
+Reasons for `unverified`:
+
+- `Drive reported no Content digest within 2m0s of the last upload` (the
+  duration is the `--verify-timeout`);
+- `Drive has not reported a Content digest yet` (`--verify-timeout=0`);
+- `cannot read the file's Content digest: <error>`;
+- `download failed: <error>` (`--verify=download`);
+- `verification interrupted`.
+
+Reasons for `mismatch`:
+
+- `Drive reports Content digest <hex>, the file sent has <hex>`;
+- `the downloaded file has SHA-256 <hex>, the file sent has <hex>`
+  (`--verify=download`).
+
+#### JSON
+
+`--json` emits exactly one object, with the same shape for a dry run, a real
+run that succeeded and a real run that did not:
+
+```sh
+pxd sync /home/ci/work /models/latest --dry-run --json
+```
+
+```json
+{"ok":true,"dry_run":true,"source":"/home/ci/work","destination":"/models/latest","files":[{"path":"gone.md","outcome":"remote_only","size":13,"verification":null,"reason":null},{"path":"new.md","outcome":"created","size":3,"verification":null,"reason":null},{"path":"notes.md","outcome":"updated","size":3,"verification":null,"reason":null},{"path":"pending.md","outcome":"updated","size":4,"verification":null,"reason":"remote digest unavailable"}],"totals":{"created":{"count":1,"bytes":3},"updated":{"count":2,"bytes":7},"skipped":{"count":0,"bytes":0},"ignored":{"count":0,"bytes":0},"remote_only":{"count":1,"bytes":13},"failed":{"count":0,"bytes":0},"trashed_bytes":25}}
+```
+
+The real run of the same tree differs only in `dry_run` and in the
+`verification` of the transferred files:
+
+```sh
+pxd sync /home/ci/work /models/latest --json
+```
+
+```json
+{"ok":true,"dry_run":false,"source":"/home/ci/work","destination":"/models/latest","files":[{"path":"gone.md","outcome":"remote_only","size":13,"verification":null,"reason":null},{"path":"new.md","outcome":"created","size":3,"verification":"verified","reason":null},{"path":"notes.md","outcome":"updated","size":3,"verification":"verified","reason":null},{"path":"pending.md","outcome":"updated","size":4,"verification":"verified","reason":"remote digest unavailable"}],"totals":{"created":{"count":1,"bytes":3},"updated":{"count":2,"bytes":7},"skipped":{"count":0,"bytes":0},"ignored":{"count":0,"bytes":0},"remote_only":{"count":1,"bytes":13},"failed":{"count":0,"bytes":0},"trashed_bytes":25}}
+```
+
+- `source` is the absolute local path; `destination` is the canonical Drive
+  path.
+- `files` has one entry per path, relative to `<dir>` with `/` separators and
+  sorted by path. Every key is always present. An empty `<dir>` gives
+  `"files":[]`.
+- `size` is the local file's size in bytes; for `remote_only` it is the size
+  Drive reports. It is `null` only where there is no file size to give.
+- `reason` explains the outcome. For a transferred file whose outcome needs no
+  explanation it explains an `unverified` or `mismatch` verification instead;
+  otherwise it is `null`. An `updated` file with
+  `"reason":"remote digest unavailable"` keeps that reason even when it ends
+  `unverified`.
+- `totals` has `count` and `bytes` for each of the six outcomes, always all
+  six. `trashed_bytes` is the size of the Drive files that updates replace: in
+  a dry run what a real run would send to the trash, in a real run what that
+  run did send there.
+
+A Sync that is **incomplete** (at least one path `failed` in a real run) has
+`"ok":false` and adds the three keys of the failure envelope. Every path keeps
+its real outcome, so the files that completed are still listed:
+
+```json
+{"ok":false,"dry_run":false,"source":"/home/ci/work","destination":"/models/latest","files":[{"path":"a.txt","outcome":"failed","size":3,"verification":null,"reason":"server returned HTTP 503 Service Unavailable"},{"path":"notes.md","outcome":"updated","size":3,"verification":"verified","reason":null},{"path":"same.md","outcome":"skipped","size":4,"verification":null,"reason":null}],"totals":{"created":{"count":0,"bytes":0},"updated":{"count":1,"bytes":3},"skipped":{"count":1,"bytes":4},"ignored":{"count":0,"bytes":0},"remote_only":{"count":0,"bytes":0},"failed":{"count":1,"bytes":3},"trashed_bytes":3},"error_code":"SERVER_ERROR","message":"Sync incomplete: 1 path failed: a.txt: server returned HTTP 503 Service Unavailable","details":{"failed":1,"path":"a.txt","status":503}}
+```
+
+`error_code` and the exit code are those of the cause: the error that stopped
+the Sync, or else that of the first `failed` path in path order. `details`
+keeps the cause's own details and adds `failed` (how many paths failed) and,
+when the cause belongs to one path, `path`. When transferred files are also not
+proven, `details` counts them in `unverified` and `mismatch`.
+
+A Sync that transferred everything but is **not proven Verified** has
+`"ok":false` with `SYNC_NOT_VERIFIED` (exit `8`). `details` has the `unverified`
+and `mismatch` counts and the `path` and `reason` of the first such file in path
+order:
+
+```json
+{"ok":false,"dry_run":false,"source":"/home/ci/work","destination":"/models/latest","files":[{"path":"a.txt","outcome":"created","size":3,"verification":"unverified","reason":"Drive reported no Content digest within 2m0s of the last upload"},{"path":"gone.md","outcome":"remote_only","size":13,"verification":null,"reason":null},{"path":"notes.md","outcome":"updated","size":3,"verification":"unverified","reason":"remote digest unavailable"}],"totals":{"created":{"count":1,"bytes":3},"updated":{"count":1,"bytes":3},"skipped":{"count":0,"bytes":0},"ignored":{"count":0,"bytes":0},"remote_only":{"count":1,"bytes":13},"failed":{"count":0,"bytes":0},"trashed_bytes":3},"error_code":"SYNC_NOT_VERIFIED","message":"Sync not Verified: 2 files not proven (2 unverified): a.txt: Drive reported no Content digest within 2m0s of the last upload","details":{"mismatch":0,"path":"a.txt","reason":"Drive reported no Content digest within 2m0s of the last upload","unverified":2}}
+```
+
+A failure **before the Sync plan exists** (a usage error, a `<drive-folder>`
+that is a file, refused credentials, a Drive folder that cannot be listed) is
+the ordinary [failure envelope](#failure-envelope), without `files` or `totals`.
+
+#### Exit codes
+
+| Code | Meaning for `pxd sync` |
+| --- | --- |
+| `0` | A dry run that built its Sync plan, whatever it lists. A real run in which every `created` and `updated` file was transferred and none is `unverified` or `mismatch`. |
+| `8` | Everything was transferred, but at least one file is `unverified` or `mismatch` (`SYNC_NOT_VERIFIED`). Run the same command again: a `mismatch` file is sent again, and an `unverified` file is `skipped` once Drive reports a matching Content digest. |
+| other | The Sync is incomplete; the code is that of the cause. `5` (`NODE_NAME_EXISTS`) for a type clash, `7` for a network failure, `6` for `UPLOAD_TOO_LARGE` / `QUOTA_EXCEEDED`, `3` for refused credentials, `2` (`INVALID_LOCAL_PATH`) for a local file that cannot be read. |
+
+When a path failed **and** a transferred file is not proven, the exit code is
+that of the failed transfer, not `8`; the transferred files still show their
+verification.
+
+#### Human and plain output
+
+One line per path, then a title line and the totals, on stdout. A real run that
+put files through verification adds the three verification counts:
+
+```
+created a.txt (3 B, unverified: Drive reported no Content digest within 2m0s of the last upload)
+skipped same.md (4 B)
+Sync /home/ci/work -> /models/latest
+created 1 (3 B), updated 0 (0 B), skipped 1 (4 B), ignored 0 (0 B), remote_only 0 (0 B), failed 0 (0 B), to trash 0 B, verified 0, unverified 1, mismatch 0
+```
+
+A dry run is titled `Sync plan (dry run, nothing changed) <dir> -> <drive-folder>`.
+On a failure the same report goes to stdout and `error: <message>` to stderr.
+Upload progress goes to stderr, and so does one line saying how long
+`--verify=digest` may wait for Content digests; neither is printed with
+`--json` or `--quiet`.
+
+#### Limits
+
+- One-way, local to Drive. There is no Drive-to-local Sync and no `--delete`:
+  `remote_only` files are never touched.
+- Trashed files still count towards the storage quota, and `pxd sync` never
+  empties the trash. Repeated updates of large files fill it; empty it yourself
+  with `pxd trash empty --yes` when the old versions are no longer needed.
+- `.pxdignore` is read only at the root of `<dir>`.
+- Empty files and symlinks (and other special files) cannot be transferred:
+  they are `ignored` with a reason. Empty local folders are not created.
+- Against a Drive that reports no Content digests, every file that already
+  exists on Drive is `updated` (`remote digest unavailable`) and uploaded again
+  on every run, and under the default `--verify=digest` every transferred file
+  ends `unverified`, so the run exits `8`. `--verify=download` can still prove
+  the transferred files there, at the cost of downloading them.
+- Renames are not detected, two Syncs into the same Drive folder at the same
+  time are not guarded against, and an interrupted upload starts that file over
+  on the next run.
 
 ### download
 
@@ -772,8 +1105,14 @@ in which case built-in defaults apply.
 - Personal access tokens are managed only in Drive web; `pxd` just uses them.
 - Interactive-TTY confirmations use a simple yes/no prompt; there is no
   `--dry-run` for `rm` or `trash empty`.
-- No checksums are exposed by the API, so `--if-changed` and the download
-  resume are size-based; a same-size change is not detected.
+- `--if-changed` and `pxd sync` compare Content digests, which Drive works out
+  after an upload. Until Drive reports one for a file (`"content_digest":null`),
+  that file counts as changed and is uploaded again. `pxd download` does not use
+  the Content digest: it checks only the final size (`DOWNLOAD_SIZE_MISMATCH`).
+- `pxd sync` is one-way, local to Drive. It has no `--delete`, never empties the
+  trash, detects no renames (a renamed file is `created` under the new name and
+  `remote_only` under the old one), and does not guard against two Syncs
+  running into the same Drive folder at once.
 - Uploads and downloads are sequential per file with a bounded worker pool
   (`-j`). Large uploads are multipart, but not resumable: an interrupted upload
   starts over.
